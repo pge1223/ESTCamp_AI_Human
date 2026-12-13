@@ -2,6 +2,95 @@
 
 ---
 
+## [기능 정리] 턴 단위 상태 추적 루프 (2026-06-09 ~ 06-18)
+
+> 날짜별 기록에 흩어져 있던 내용을 기능 단위로 다시 정리한 항목.
+> 커밋: `574fe14`(06-09, 원본 PR #49) → `2a0c271`(06-11) → `503890d`(06-17) → `546f89f`(06-18)
+
+### 배경
+- 06-04 jyj가 Redis 컨텍스트 틀을 먼저 구현함 (`a3aa1a2`): 키 구조(`session:{id}:state / summary / characters / history / turn`), `get_context`, `update_state` 함수.
+- 단, 이 시점의 `state`는 **채우는 주체가 없었음** — `PATCH /chats/{id}/state`로 수동 입력만 가능.
+- `sync_to_db()`는 `# TODO: 가연님 DB 연결 후 구현` 상태로 비어 있었음.
+- → 매 턴 AI가 스스로 상태를 갱신하고, 그 상태가 다음 턴 프롬프트로 돌아가는 **루프**를 만드는 것이 목표.
+
+### 전체 흐름
+```
+사용자 입력
+  → get_context(): Redis에서 state·summary·history 조회 (비어 있으면 DB에서 복원)
+  → build_messages(): [사건 요약] + [직전 장면 요약(state)] + 최근 대화로 프롬프트 조립
+  → LLM 응답 (JSON)
+      narration / speaker / dialogue      → 화면 출력
+      state_changes { trust_delta, event } → 이번 턴 변화
+      internal_note                        → 이번 턴 한 줄 요약 (사용자에게 안 보임)
+  → parse_ai_response(): JSON 파싱 (깨진 JSON은 정규식 폴백)
+  → event가 null이면 1회 재생성 요청
+  → update_state(chat_id, internal_note): Redis state 갱신
+  → turn % 5 == 0 이면 sync_to_db(): Redis → DB 백업
+  → 다음 턴에서 이 state가 다시 프롬프트로 주입됨
+```
+
+### 1. 응답 JSON 스키마 설계 (`574fe14`, 06-09)
+- 소설 응답과 상태 정보를 **한 번의 LLM 호출**로 같이 받도록 출력 스키마 정의 → 상태 추출용 별도 LLM 호출 없음.
+  ```json
+  {
+    "narration": "장면 묘사, 행동, 감정 서술",
+    "dialogue": "캐릭터 대사",
+    "state_changes": { "trust_delta": 0, "event": null },
+    "internal_note": "서버 저장용 요약. 사용자에게 보이지 않음"
+  }
+  ```
+- `trust_delta`: 캐릭터-사용자 신뢰도 변화량 (-5 ~ +5 정수)
+- `event`: 새 사건 시작 시 한 줄 요약, 없으면 null
+- `internal_note`: 이번 턴의 서사 핵심 한 줄 (초기 규칙: 장소·상태·핵심사건)
+- `CRITICAL_OUTPUT_RULE`을 프롬프트 최상단에 영문으로 배치해 JSON 출력 강제.
+- 설계 단계에서 `SessionState` 구조 정의: 장소, 시간대, 현재 사건, 신뢰도, 이야기 단계(도입부/전개/클라이맥스/결말).
+
+### 2. 프롬프트 조립 · 응답 파싱 모듈 (`574fe14`, 06-09)
+- `backend/app/prompts.py` 신설 (이후 `prompts/` 패키지로 분리)
+  - `build_prompt_messages()`, `build_messages()`: 고정 역할 → 세계관/캐릭터 → 현재 상태 → 이전 흐름 → 사용자 입력 → 출력 규칙 순서로 조립
+  - `parse_ai_response()`: JSON 파싱, 실패 시 필드별 정규식 추출, 그래도 실패하면 기본값(`trust_delta: 0, event: null`)으로 폴백
+- 응답을 narration / dialogue로 분리해 SSE `event: reply`로 전달 → 프론트 말풍선 분리.
+
+### 3. 상태 갱신 루프 연결 (`574fe14`, 06-09)
+- `chats.py` 스트림 처리에서 매 턴 `internal_note`를 `update_state()`로 Redis state에 저장.
+- 다음 턴 `build_messages()`에서 state를 프롬프트에 주입 (06-09: `[현재 상태]` → 06-17 `503890d`: `[직전 장면 요약 — 이미 일어난 일. 반복하지 말고 다음으로 전진할 것]`으로 변경, 같은 장면 반복 방지).
+
+### 4. DB 동기화 · 복원 (`574fe14`, 06-09)
+- `sessions` 테이블에 `current_state`, `story_summary` 컬럼 추가 (마이그레이션 `d4e5f6a7b8c9_add_context_columns_to_sessions.py`).
+- `sync_to_db()` 실제 구현: 5턴마다(`DB_SYNC_INTERVAL = 5`) Redis의 state·summary를 DB에 백업.
+- `get_context()` DB fallback: Redis에 state·summary·history가 없으면 DB에서 읽어 Redis에 다시 채움 → Redis 재시작·만료 후에도 이어쓰기 가능.
+- 참고: `story_summary` 컬럼과 동기화는 내가 추가했고, 이 값을 누적 요약으로 채우는 로직은 jyj의 `services/memory.py`(RAG-lite).
+
+### 5. 서비스 분리 (`2a0c271`, 06-11)
+- Redis 헬퍼를 `services/chat_context.py`로 분리: `get_context`, `init_context_if_empty`, `append_history`, `update_state`, `sync_to_db`, `key_*`.
+- 작가 AI 채팅용 작가별 히스토리(`session:{id}:author_history:{author_id}`)와 작가 전환 시 이전 질문 전달(`get_prev_user_questions`)도 이 파일에 추가.
+- 06-11 dev 머지 충돌 시(fake150907 `8d13369`) 이 분리 구조를 유지하는 쪽으로 해결됨.
+- 현재 상태: `chat_context.py`는 `author_chat.py`가 사용. `chats.py`에는 머지 과정에서 같은 헬퍼가 인라인으로 다시 정의되어 있음 → 추후 정리 대상.
+
+### 6. 장면 정체 방지 (`503890d` 06-17, `546f89f` 06-18)
+- 06-17: `internal_note` 규칙 변경 — 장소·상태 전체 요약 대신 **이번 턴에 새로 발생한 사건·변화만** 한 줄로. 심리·상태 목록 나열 금지, 사건 없으면 빈 문자열.
+  - state가 "직전 장면 요약"으로 주입되므로, 상태 나열이 쌓이면 다음 턴이 같은 장면을 반복하는 문제를 줄이기 위함.
+  - 같은 커밋에서 응답 JSON의 `story_phase` 필드 제거 (파싱·로그 포함).
+- 06-18: `internal_note` 예시를 추리 장르("단서 발견 → 대치")에서 장르 중립("비밀 털어놓음", "거리가 가까워짐")으로 교체.
+- 06-18: `state_changes.event`가 null이면 "장면이 전진하지 않았다"는 피드백과 함께 1회 재생성 요청. 재생성도 null이면 원래 응답 유지.
+
+### 관련 파일 (현재 기준)
+- `backend/app/prompts/story.py` — 출력 스키마·필드 규칙 (L28~53)
+- `backend/app/prompts/__init__.py` — `parse_ai_response()`
+- `backend/app/api/v1/endpoints/chats.py` — 프롬프트 주입(L677~690), 파싱·재생성·상태 저장(L937~991), DB 동기화 호출(L1074)
+- `backend/app/services/chat_context.py` — Redis 헬퍼 · DB 복원/동기화
+- `backend/app/models/session.py` — `current_state`, `story_summary`
+
+### 비슷한 팀원 기능과의 구분
+| | 내 작업 (턴 단위 상태 추적) | fake150907 ContextManager (`a33ecf9`) | jyj memory (`7206523`) |
+|---|---|---|---|
+| 목적 | 매 턴 장면 변화 추적 → 다음 턴 연결 | 10턴 초과 시 오래된 대화 압축 (토큰 절약) | 긴 대화 누적 요약 (세계관 일관성) |
+| 방식 | 소설 응답 JSON에 함께 생성 | 별도 LLM 호출로 3~4문장 요약 | 별도 LLM 호출로 증분 요약 + 임베딩 기반 관련 기억 검색 |
+| 저장 | Redis state → DB `current_state` | DB `context_summary` | DB `story_summary` 직접 갱신 |
+| 현재 사용 | 사용 중 (`/chats/{id}/stream`) | 미사용 (`POST /sessions/{id}/dialogues/stream`, 프론트 호출 없음) | 사용 중 |
+
+---
+
 ## 2026-06-18
 
 ### 오늘 한 일
