@@ -91,6 +91,120 @@
 
 ---
 
+## [기능 정리] 백엔드 작업 전체 (2026-06-05 ~ 06-18)
+
+> 날짜별 기록에는 UI 작업 위주로 남아 있어, 백엔드 작업을 기능 단위로 다시 정리한 항목.
+> 기준: `origin/dev`(`5b15aa4`) 시점의 `git blame` + 커밋 이력. 다른 팀원이 처음 만든 코드를 내가 고친 경우는 경계를 따로 적음.
+
+### 기여 규모 (현재 코드 기준, 내가 작성한 줄 / 전체)
+| 파일 | 줄 수 | 역할 |
+|---|---|---|
+| `api/v1/endpoints/mypage.py` | 780 / 875 | 마이페이지 API 전체 |
+| `api/v1/endpoints/chats.py` | 641 / 1545 | 스토리 채팅 (jyj 678줄과 공동) |
+| `core/personas.py` | 504 / 1017 | 작가 페르소나·피드백·추천문장 프롬프트 |
+| `api/v1/endpoints/author_chat.py` | 423 / 437 | 작가 AI 패널 API |
+| `services/chat_context.py` | 179 / 179 | Redis 컨텍스트 서비스 |
+| `services/illustration_openai.py` | 170 / 170 | OpenAI 삽화 생성 |
+| `prompts/story.py` | 156 / 193 | 스토리 출력 스키마·진행 규칙 |
+| `prompts/opening.py` · `author.py` · `world.py` · `lyric.py` | 134 · 125 · 48 · 66 (전부) | 기능별 프롬프트 |
+| `api/v1/endpoints/taste.py` · `core/taste_recommend_prompt.py` | 121 / 121 · 90 / 109 | 취향 분석·추천 |
+| `api/v1/endpoints/novels.py` · `sessions.py` · `worlds.py` · `opening_scene.py` | 93 · 84 · 76 · 55 | 원고·세션·세계관 |
+| DB 마이그레이션 | 7개 | 아래 표 참고 |
+
+### 1. 대화 흐름 · 턴 단위 상태 추적
+- 위 [기능 정리] 턴 단위 상태 추적 루프 참고.
+- 요약: 응답 JSON 스키마(`state_changes`, `internal_note`) → 매 턴 state 갱신 → 다음 턴 주입 → 5턴마다 DB 동기화·복원. 프롬프트 조립(`build_messages`)과 응답 파싱(`parse_ai_response`) 모듈.
+
+### 2. 스토리 프롬프트 엔진 (`chats.py` `build_messages`, `prompts/story.py`)
+시스템 프롬프트를 규칙 블록 단위로 조립하는 구조를 만들고, 품질 문제가 생길 때마다 규칙 블록을 추가함.
+- **역할 규칙** (06-18 통합): 사용자가 조종하는 주인공의 대사·행동은 AI가 생성 금지, AI는 현재 장면 NPC 반응만 생성. `[현재 장면 인물]`에 주인공/NPC 목록을 명시해 등장 여부를 맥락으로 판단. 기존 3분기 로직과 `protagonist_dialogue` 필드를 `dialogue` 하나로 단일화.
+- **다중 인물 화자 배분 규칙** (`fc2a1d9`, 06-16): AI 인물이 여럿일 때 personality의 직업·역할(직원/손님 등)로 대사 주체를 판단, narration의 행동 주체와 speaker 일치 강제.
+- **세계관 규칙 강조**: world_context의 `[세계관 규칙]`을 따로 뽑아 시스템 프롬프트 상단에 `절대 준수` 블록으로 재주입.
+- **캐릭터 지시문 파서** (`_parse_char_directive_rule`, 06-14 주입 → 06-17/18 개선): 사용자가 쓴 캐릭터 지시문을 호칭 규칙 + 행동 규칙 두 블록으로 변환해 시스템 프롬프트에 강제 주입. 들여쓰기 헤더 포맷과 구버전 `- 이름: 내용` 포맷 모두 지원.
+- **혼자 장면 처리** (`942f68a` 06-15, `b5c4018` 06-16): 입력에 "혼자·홀로·독백" 등 신호가 있으면 등장인물 목록을 프롬프트에서 제외. 나레이션에 혼자 신호가 있는데 조연 speaker가 나오는 모순을 코드에서 차단. "없단듯이" 같은 비유 표현은 신호에서 제외.
+- **진행 규칙 세트** (06-18): `PACING_RULE`(미래 사건 앞당김 방지), `SCENE_CONTEXT_RULE`(현재 장면 맥락 우선), `STORY_PROGRESS_RULE`(매 응답 장면 진행 강제), `PROGRESS_RULE` / `PROGRESS_RULE_ROMANCE` 장르 분기(로맨스는 시선·거리·말끝 변화도 진행으로 인정).
+- **사건 없는 응답 재생성** (06-18): `state_changes.event`가 null이면 1회 재생성.
+
+### 3. 캐릭터 일관성 후처리 (`chats.py`)
+LLM 출력이 흔들려도 화면에는 일관된 값이 나가도록 코드 레벨에서 보정.
+- **호칭 치환** (`apply_address_rules`, `_parse_addr`, 06-17): "X를 Y라고 부른다" 규칙을 파싱해 대사 속 잘못된 호칭을 치환. 앞뒤 한글 음절을 확인해 "나와" 같은 단어 일부는 치환하지 않음. `characters.address_rules` 컬럼 추가.
+- **화자 보정 보강** (06-16): jyj의 `_resolve_speaker`(L1 출력 화자 검증, `29cfaed`)에 "엄마·아빠" 같은 호칭이 speaker로 오면 personality 키워드로 실제 인물을 찾는 로직 추가.
+
+### 4. 세계관 컨텍스트 (`chats.py`, `worlds.py`, `prompts/world.py`)
+- **서버 기준 세계관** (`503890d`, 06-17): 프론트가 조립해 보내던 world_context를 무시하고 항상 서버 DB에서 재구성 → 세계관 수정이 다음 턴에 바로 반영. (`_build_world_context` 원본은 jyj `7206523`, 이후 내가 96줄 중 60줄 수정.)
+- **배경 필드 약화** (06-18): 배경 장소를 "반드시"가 아닌 "참고용"으로 주입해 장소 고정 현상 완화.
+- **추리 숨겨진 사실 생성** (`POST /worlds/{id}/hidden-facts/generate`, 06-17): 세계관·인물로 진범·결정적 물증·숨은 동기·복선 3~5개를 생성해 `worlds.hidden_facts`에 저장. `persona_id` 전달로 추리 작가(차로운) 채팅에 `[추리 설정]`으로 주입.
+- `prompts/world.py`: 주인공·AI 인물·다중 화자·호칭·추리 규칙 블록 상수 분리.
+
+### 5. 작가 AI 패널 (`author_chat.py`, `prompts/author.py`, `personas.py`)
+소설 속 인물이 아닌 작가 페르소나(백야·차로운·한여름·김도현)가 소설 밖에서 조언하는 오른쪽 패널 백엔드. (06-11 `2a0c271` 신설)
+- `POST /chats/{id}/author/message`: `chat` 모드(작가 말투 조언) / `feedback` 모드(문장 피드백). 응답에 문장 추천 여부(`shouldRecommend`) 마커 포함.
+- `POST /chats/{id}/author/rewrite`: 원문 + 피드백 → 고친 추천 문장 (`build_rewrite_prompt`, `build_feedback_prompt`, 06-11 `5f615bd`).
+- `GET /chats/{id}/author/history`: 작가별 대화 기록.
+- 컨텍스트 주입: 세계관, 줄거리 요약, 작가 메모, 최근 소설 대화 5턴, jyj memory RAG의 관련 사건, 오프닝 장면(06-18 `a78aae1`).
+- 작가별 히스토리 분리(`author_history:{author_id}`) + 작가 전환 시 다른 작가에게 했던 최근 질문 5개 전달(`get_prev_user_questions`) → 토큰 절약과 맥락 유지 (06-11 `56649ce`).
+
+### 6. 취향저격 AI (`taste.py`, `mypage.py`, `author_chat.py`, `core/taste_recommend_prompt.py`)
+- **취향 분석** (06-12 `3d0167a`): 사용자가 좋아하는 작품 목록 → LLM이 장르·테마 성향을 0.0~1.0 수치 JSON으로 추정 → `user_chat_taste`, `user_taste_profile` 테이블에 저장. 마이페이지 `POST /mypage/taste/setup`은 카테고리별 작품으로 선호 장르 프로필 생성.
+- **다음 문장 추천** (`POST /chats/{id}/author/taste-recommend`): 취향 프로필 + 세계관·줄거리 + 최근 대화 + 작가 성향 → 추천 문장 3개 (06-12 `0511fbc`).
+  - 06-14 `d76faf8`: 작가별 추천 고도화, 최근 대화를 DB 동기화 주기와 무관하게 Redis에서 직접 읽어 항상 최신 반영.
+  - 06-15 `b96814c`: 선택지 기반 추천, Anti-Mirroring(직전 대사 따라 하기 방지) 강화. 06-15 `602d765`: 따옴표 정규화.
+  - 저장 문장 기반 개인화 RAG(`personalize.retrieve_user_voice`)는 jyj 작업(06-16), 추천 프롬프트에 섹션으로 연결됨.
+
+### 7. 가사 적용 AI (`POST /chats/{id}/author/lyric-apply`, `prompts/lyric.py`, 06-17)
+- 2단계 파이프라인: ① 노래 입력 → 감정·주제·분위기·강도·서사 JSON 추출 ② 추출된 메타데이터만으로 소설 장면 생성.
+- 가사 원문은 장면 생성 단계에 넘기지 않음.
+- `transform`(현재 장면을 노래 감정으로 변환, 최근 6턴 참고) / `recommend`(어울리는 장면 추천) 모드.
+
+### 8. 오프닝 장면 생성 (`opening_scene.py`, `prompts/opening.py`, 06-18 `546f89f`)
+- `GET /chats/{id}/opening`: 세계관 기반 첫 장면 나레이션 생성. 신규 세션 진입 시 1회 호출.
+- 작가 4인 전용 시스템 프롬프트 분기(`build_opening_system`). 언제든 떼어낼 수 있는 독립 모듈로 구성.
+
+### 9. 삽화 생성 — OpenAI (`services/illustration_openai.py`, 06-15 `942f68a`)
+- `POST /sessions/{id}/illustrations/generate-openai`: 세계관·장면 + 스타일 프리셋(웹툰·수채화·로맨스·판타지·지브리풍) + 네거티브 스타일 → gpt-image-1 → base64 data URL.
+- 기존 fal.ai FLUX 삽화(fake150907, 06-14)와 별도로 추가한 독립 모듈.
+
+### 10. 마이페이지 API (`mypage.py`, 06-11 `36ddde6`)
+- `GET /profile`: 작품 수, 완결 수, 집필 일수, 총 글자 수, 자주 함께한 작가 비율.
+- `GET /works`, `/works/{id}`, `/works/{id}/wiki`: 작품 목록·상세·설정집(세계관·인물·원고). (관계도 저장 `PUT /relations`는 jyj)
+- `GET /recent`: 최근 작업.
+- `GET/POST/DELETE /sentences`: 저장한 문장 관리 (`saved_sentences` 테이블).
+- `GET /author-records`: 작가별 작품 수·대화 수·별점.
+- `GET /achievements`: 첫 이야기, 첫 완결, 1만 자 돌파 등 업적 계산.
+- `GET /dashboard`: 마지막 활동 후 경과일, 이어쓰기 작품, 최근 피드백, 주간 글자 수/목표(10,000자), 작가 비율.
+- `GET /stats`: 총 글자 수, 작품당 평균, 가장 많이 함께한 작가.
+
+### 11. 세션 · 원고 · 메시지 API
+- `GET /sessions/`(목록 + 장르/작가 표시), `DELETE /sessions/{id}`.
+- `POST /sessions/{id}/restart` (06-17): 현재 세션을 완료 처리하고 같은 세계관·주인공·작가로 새 세션 생성 (새로하기).
+- `PUT /sessions/{id}/novel/draft` (06-11): 원고 초안 upsert.
+- `POST /sessions/{id}/novel/convert` (06-11 → 06-15 개선): 대화 → 소설 원고 변환. 06-15에 LLM 호출을 빼고 DB 대화를 그대로 조합하는 방식으로 변경 → 결정적이고 빠름, 사용자 입력 누락 없음.
+- `DELETE /chats/{id}/messages/{message_id}` (06-15 `82a090b`): 참여형에서 지운 메시지를 DB에서도 삭제 → 집필형 전환 후에도 삭제 유지.
+- `POST /chats/{id}/suggestions` (06-09): 최근 6턴 + 세계관으로 주인공의 다음 행동 3개 추천, 실패 시 기본 문구.
+
+### 12. 안정성 · 인프라
+- LLM 호출 45초 타임아웃 (`services/llm.py`, 06-12 `3d0167a`): 초과 시 다음 프로바이더/모델 후보로 넘어감 → 응답 무한 대기 방지.
+- 초기 연동 (06-05): worlds/characters DB 연동, CORS·채팅 API 경로 정리, `chats.py`를 v1 엔드포인트로 이동.
+- 06-08 `db4edce`: 채팅 세션 연동, 소설 자동저장.
+
+### 13. DB 마이그레이션 (내가 작성한 7개)
+| 파일 | 내용 | 날짜 |
+|---|---|---|
+| `d4e5f6a7b8c9_add_context_columns_to_sessions` | `sessions.current_state`, `story_summary` | 06-09 |
+| `e1f2a3b4c5d6_add_author_id_to_sessions` | `sessions.author_id` (작가 선택 저장) | 06-08 |
+| `f1a2b3c4d5e6_add_mypage_tables` | `saved_sentences` 테이블 등 마이페이지용 | 06-11 |
+| `g7h8i9j0k1l2_add_user_taste` | `user_chat_taste` (작품 목록·취향 JSONB) | 06-12 |
+| `h8i9j0k1l2m3_add_user_taste_profile` | `user_taste_profile` (선택 작품·취향 프로필) | 06-12 |
+| `m3n4o5p6q7r8_add_address_rules_to_characters` | `characters.address_rules` | 06-17 |
+| `n4o5p6q7r8s9_add_hidden_facts_to_worlds` | `worlds.hidden_facts` | 06-17 |
+
+### 내 작업이 아닌 것 (blame에 내 이름이 보여도 제외)
+- Redis 컨텍스트 기본 틀 (jyj `a3aa1a2`), `_build_world_context` 원본 (jyj), `_resolve_speaker` L1 (jyj), `memory.py` RAG-lite·`personalize.py` (jyj), 관계도 저장 API (jyj).
+- `dialogues.py`의 10턴 초과 요약 로직: 원작자는 fake150907(`a33ecf9` ContextManager). 이후 코드를 옮기며 blame상 내 이름으로 표시될 뿐 내 작업 아님.
+- fal.ai FLUX 삽화 (fake150907).
+
+---
+
 ## 2026-06-18
 
 ### 오늘 한 일
